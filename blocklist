@@ -1,24 +1,29 @@
 <?php
-$blocklist_file = __DIR__ . '/asrc.txt';
+// ipblocker / blocklist
+// Loaded from wp-config.php via require.
+// Lives under wp-content/uploads/ so it is writable on managed shared hosting.
+//
+// Flow (see plan):
+//   1. Compute device fingerprint (native TLS -> CF Transform headers -> header+JS fallback)
+//   2. If device fp is in dsrc.txt -> 403
+//   3. Trusted allowlist (Googlebot / excluded CIDRs / trusted UA) -> allow
+//   4. Pattern match on URL / UA -> append IP to asrc.txt, clear as_pass, show challenge
+//   5. Pass-cookie check -> allow
+//   6. IP already in asrc.txt -> show challenge
+//   7. Otherwise allow
+
+require_once __DIR__ . '/ipblocker-config.php';
+
+$blocklist_file   = __DIR__ . '/asrc.txt';
+$device_block_file = __DIR__ . '/dsrc.txt';
+
 $default_ips = ['34.223.64.17', '136.243.228.198', '71.226.123.168', '152.42.219.230', '65.21.113.246', '5.189.188.55', '176.65.132.19', '62.60.130.210', '160.250.132.165', '176.65.132.19', '62.60.130.228'];
 
-// Initialize blocklist with consistent format if file doesn't exist
-if (!file_exists($blocklist_file)) {
-    $init_entries = array_map(function ($ip) {
-        return "$ip, [INIT]";
-    }, $default_ips);
-    file_put_contents($blocklist_file, implode(PHP_EOL, $init_entries) . PHP_EOL);
-}
-
-// Read blocklist as array of lines
-$blocklist = file($blocklist_file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-
-$current_ip = $_SERVER['REMOTE_ADDR'] ?? 'UNKNOWN';
+$current_ip  = $_SERVER['REMOTE_ADDR'] ?? 'UNKNOWN';
 $current_url = $_SERVER['REQUEST_URI'] ?? 'UNKNOWN';
-$user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'UNKNOWN';
-$timestamp = date('Y-m-d H:i:s');
+$user_agent  = $_SERVER['HTTP_USER_AGENT'] ?? 'UNKNOWN';
+$timestamp   = gmdate('Y-m-d\TH:i:s\Z');
 
-// Exclusion CIDRs and Trusted User Agents
 $exclusion_cidrs = [
     '66.249.64.0/19',    // Googlebot IPv4
     '2001:4860::/32',    // Googlebot IPv6
@@ -31,125 +36,407 @@ $trusted_user_agents = [
     'GoogleOther', 'Google-InspectionTool', 'googlebot.com', 'googleusercontent.com'
 ];
 
-// Extract only IPs from blocklist entries
-function getOnlyIp($blocklist) {
-    $ips = [];
-    foreach ($blocklist as $entry) {
-        $parts = explode(',', $entry);
-        if (!empty($parts[0])) {
-            $ips[] = trim($parts[0]);
-        }
-    }
-    return $ips;
+// ---------------------------------------------------------------------------
+// Structured txt format helpers (used by asrc.txt and dsrc.txt)
+// Line format: key=<v>\tip=<v>\tts=<ISO8601>\turl=<v>\tua=<v>
+// Values are rawurlencode()'d so tabs / newlines / = in UA or URL are safe.
+// ---------------------------------------------------------------------------
+
+function poolEncodeLine($key, $ip, $ts, $url, $ua) {
+    return 'key=' . rawurlencode($key)
+         . "\tip=" . rawurlencode($ip)
+         . "\tts=" . rawurlencode($ts)
+         . "\turl=" . rawurlencode($url)
+         . "\tua=" . rawurlencode($ua);
 }
 
-// CIDR matcher for IPv4 and IPv6
+function poolParseLine($line) {
+    $line = rtrim($line, "\r\n");
+    if ($line === '' || strpos($line, 'key=') !== 0) return null;
+    $out = ['key' => '', 'ip' => '', 'ts' => '', 'url' => '', 'ua' => ''];
+    foreach (explode("\t", $line) as $pair) {
+        $eq = strpos($pair, '=');
+        if ($eq === false) continue;
+        $k = substr($pair, 0, $eq);
+        $v = rawurldecode(substr($pair, $eq + 1));
+        if (array_key_exists($k, $out)) $out[$k] = $v;
+    }
+    if ($out['key'] === '') return null;
+    return $out;
+}
+
+function poolReadAll($file) {
+    if (!file_exists($file)) return [];
+    $lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if ($lines === false) return [];
+    return $lines;
+}
+
+function poolHasKey($file, $key) {
+    $needle = 'key=' . rawurlencode($key) . "\t";
+    foreach (poolReadAll($file) as $line) {
+        if (strpos($line, $needle) === 0) return true;
+    }
+    return false;
+}
+
+// For fb: entries we want a prefix match ignoring the <client> tail.
+function poolHasKeyPrefix($file, $prefix) {
+    $needle = 'key=' . rawurlencode($prefix);
+    foreach (poolReadAll($file) as $line) {
+        if (strpos($line, $needle) === 0) return true;
+    }
+    return false;
+}
+
+function poolAppend($file, $key, $ip, $ts, $url, $ua) {
+    if (poolHasKey($file, $key)) return;
+    $line = poolEncodeLine($key, $ip, $ts, $url, $ua) . PHP_EOL;
+    $fh = @fopen($file, 'a');
+    if (!$fh) return;
+    if (flock($fh, LOCK_EX)) {
+        fwrite($fh, $line);
+        fflush($fh);
+        flock($fh, LOCK_UN);
+    }
+    fclose($fh);
+}
+
+function poolRemoveKey($file, $key) {
+    if (!file_exists($file)) return;
+    $needle = 'key=' . rawurlencode($key) . "\t";
+    $fh = @fopen($file, 'c+');
+    if (!$fh) return;
+    if (!flock($fh, LOCK_EX)) { fclose($fh); return; }
+    $kept = [];
+    rewind($fh);
+    while (($line = fgets($fh)) !== false) {
+        if (strpos($line, $needle) !== 0) $kept[] = rtrim($line, "\r\n");
+    }
+    ftruncate($fh, 0);
+    rewind($fh);
+    if (!empty($kept)) fwrite($fh, implode(PHP_EOL, $kept) . PHP_EOL);
+    fflush($fh);
+    flock($fh, LOCK_UN);
+    fclose($fh);
+}
+
+// ---------------------------------------------------------------------------
+// One-time migration: convert legacy comma-separated asrc.txt to structured.
+// Idempotent: detects old-format lines (no "key=" prefix) and rewrites once.
+// Wrapped in flock so concurrent requests don't race.
+// ---------------------------------------------------------------------------
+
+function migrateLegacyPool($file) {
+    if (!file_exists($file) || filesize($file) === 0) return;
+    // Fast path: if the first line already starts with "key=", assume converted.
+    $fp = @fopen($file, 'r');
+    if ($fp) {
+        $first = fgets($fp);
+        fclose($fp);
+        if ($first !== false && strpos($first, 'key=') === 0) return;
+    }
+    $fh = @fopen($file, 'c+');
+    if (!$fh) return;
+    if (!flock($fh, LOCK_EX)) { fclose($fh); return; }
+    $needs = false;
+    $converted = [];
+    rewind($fh);
+    while (($line = fgets($fh)) !== false) {
+        $trim = rtrim($line, "\r\n");
+        if ($trim === '') continue;
+        if (strpos($trim, 'key=') === 0) {
+            $converted[] = $trim;
+            continue;
+        }
+        $needs = true;
+        // legacy forms:
+        //   "<ip>, [INIT]"
+        //   "<ip>, <time>, <url>, <ua>"
+        $parts = array_map('trim', explode(',', $trim, 4));
+        $ip  = $parts[0] ?? '';
+        $ts  = $parts[1] ?? '';
+        $url = $parts[2] ?? '';
+        $ua  = $parts[3] ?? '';
+        if ($ip === '') continue;
+        $converted[] = poolEncodeLine('ip:' . $ip, $ip, $ts, $url, $ua);
+    }
+    if ($needs) {
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, implode(PHP_EOL, $converted) . PHP_EOL);
+        fflush($fh);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+}
+
+// Initialize asrc.txt with the seed list if missing, in the new format.
+if (!file_exists($blocklist_file)) {
+    $lines = [];
+    foreach ($default_ips as $ip) {
+        $lines[] = poolEncodeLine('ip:' . $ip, $ip, '[INIT]', '', '');
+    }
+    @file_put_contents($blocklist_file, implode(PHP_EOL, $lines) . PHP_EOL);
+} else {
+    migrateLegacyPool($blocklist_file);
+}
+
+// ---------------------------------------------------------------------------
+// Legacy helpers kept for the trusted-allowlist check.
+// ---------------------------------------------------------------------------
+
 function ipInCidr($ip, $cidr) {
     if (strpos($cidr, '/') === false) return $ip === $cidr;
-
     list($subnet, $mask) = explode('/', $cidr);
     $mask = (int) $mask;
-
     if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-        $bin_ip = inet_pton($ip);
-        $bin_subnet = inet_pton($subnet);
+        $bin_ip = @inet_pton($ip);
+        $bin_subnet = @inet_pton($subnet);
         if ($bin_ip === false || $bin_subnet === false) return false;
-
-        $bytes = floor($mask / 8);
+        $bytes = (int) floor($mask / 8);
         $bits = $mask % 8;
-
-        if (strncmp($bin_ip, $bin_subnet, $bytes) !== 0) return false;
+        if ($bytes > 0 && strncmp($bin_ip, $bin_subnet, $bytes) !== 0) return false;
         if ($bits === 0) return true;
-
         $ip_byte = ord($bin_ip[$bytes]);
         $subnet_byte = ord($bin_subnet[$bytes]);
         $mask_byte = ~((1 << (8 - $bits)) - 1) & 0xFF;
-
         return ($ip_byte & $mask_byte) === ($subnet_byte & $mask_byte);
-    } else {
-        $ip_long = ip2long($ip);
-        $subnet_long = ip2long($subnet);
-        $mask_long = ~((1 << (32 - $mask)) - 1);
-        return ($ip_long & $mask_long) === ($subnet_long & $mask_long);
     }
+    $ip_long = ip2long($ip);
+    $subnet_long = ip2long($subnet);
+    if ($ip_long === false || $subnet_long === false) return false;
+    $mask_long = ~((1 << (32 - $mask)) - 1);
+    return ($ip_long & $mask_long) === ($subnet_long & $mask_long);
 }
 
-// Check exclusion by CIDR or UA
 function isExcludedIp($ip, $cidrs) {
-    foreach ($cidrs as $cidr) {
-        if (ipInCidr($ip, $cidr)) return true;
-    }
+    foreach ($cidrs as $cidr) if (ipInCidr($ip, $cidr)) return true;
     return false;
 }
 
 function isExcludedUserAgent($ua, $allow_list) {
-    foreach ($allow_list as $allowed) {
-        if (stripos($ua, $allowed) !== false) return true;
-    }
+    foreach ($allow_list as $allowed) if (stripos($ua, $allowed) !== false) return true;
     return false;
 }
 
-// Reverse DNS and forward DNS check for real Googlebot
 function isRealGooglebot($ip) {
-    $hostname = gethostbyaddr($ip);
+    $hostname = @gethostbyaddr($ip);
     if (!$hostname || !preg_match('/\.google(bot|usercontent)\.com$/i', $hostname)) return false;
-
-    $resolved_ips = gethostbynamel($hostname);
+    $resolved_ips = @gethostbynamel($hostname);
     return $resolved_ips && in_array($ip, $resolved_ips);
 }
 
-// Log suspicious IP and block it
-function logAndBlock($ip, $url, $ua, $time, &$blocklist, $blocklist_file) {
-    $logged_ips = getOnlyIp($blocklist);
+// ---------------------------------------------------------------------------
+// Device fingerprint chain: TLS (layer 1) -> CF Transform (layer 2) -> fb (layer 3)
+// ---------------------------------------------------------------------------
 
-    if (!in_array($ip, $logged_ips)) {
-        $entry = "$ip, $time, $url, $ua";
-        $blocklist[] = $entry;
-        file_put_contents($blocklist_file, implode(PHP_EOL, $blocklist) . PHP_EOL);
+function computeDeviceFingerprint() {
+    // Layer 1: native server TLS fingerprint (mod_sslhaf, mod_ja3, PECL, Lua).
+    $tls_env_keys = ['SSL_CLIENT_JA4', 'SSL_CLIENT_JA3', 'SSL_CLIENT_JA3_HASH', 'HTTP_X_SSL_JA3', 'HTTP_X_SSL_JA4'];
+    foreach ($tls_env_keys as $k) {
+        if (!empty($_SERVER[$k])) {
+            return ['kind' => 'tls', 'value' => (string) $_SERVER[$k]];
+        }
     }
+    // Layer 2: Cloudflare Transform Rule headers.
+    if (!empty($_SERVER['HTTP_CF_JA4'])) {
+        return ['kind' => 'ja4', 'value' => (string) $_SERVER['HTTP_CF_JA4']];
+    }
+    if (!empty($_SERVER['HTTP_CF_JA3_HASH'])) {
+        return ['kind' => 'ja3', 'value' => (string) $_SERVER['HTTP_CF_JA3_HASH']];
+    }
+    if (!empty($_SERVER['HTTP_CF_BOT_MANAGEMENT_JA3_HASH'])) {
+        return ['kind' => 'ja3', 'value' => (string) $_SERVER['HTTP_CF_BOT_MANAGEMENT_JA3_HASH']];
+    }
+    // Layer 3: header composite fallback (client_fp is merged in at block time).
+    $material = implode('|', [
+        $_SERVER['HTTP_USER_AGENT']          ?? '',
+        $_SERVER['HTTP_ACCEPT']              ?? '',
+        $_SERVER['HTTP_ACCEPT_LANGUAGE']     ?? '',
+        $_SERVER['HTTP_ACCEPT_ENCODING']     ?? '',
+        $_SERVER['HTTP_SEC_CH_UA']           ?? '',
+        $_SERVER['HTTP_SEC_CH_UA_PLATFORM']  ?? '',
+        $_SERVER['HTTP_SEC_CH_UA_MOBILE']    ?? '',
+    ]);
+    return ['kind' => 'fb', 'value' => hash('sha256', $material)];
+}
 
+function deviceSigKey(array $fp, $client_fp = null) {
+    if ($fp['kind'] === 'fb') {
+        return 'fb:' . $fp['value'] . ':' . ($client_fp ?: '');
+    }
+    return $fp['kind'] . ':' . $fp['value'];
+}
+
+function isDeviceBlocked(array $fp, $blockfile) {
+    if ($fp['kind'] === 'fb') {
+        // Prefix-match: ignore the <client> tail so scripted attackers (who can't
+        // supply a matching client_fp) are still hard-blocked.
+        return poolHasKeyPrefix($blockfile, 'fb:' . $fp['value'] . ':');
+    }
+    return poolHasKey($blockfile, $fp['kind'] . ':' . $fp['value']);
+}
+
+function appendDeviceBlock($device_sig_key, $ip, $ts, $url, $ua, $blockfile) {
+    poolAppend($blockfile, $device_sig_key, $ip, $ts, $url, $ua);
+}
+
+function removeIpFromPool($ip, $poolfile) {
+    poolRemoveKey($poolfile, 'ip:' . $ip);
+}
+
+// ---------------------------------------------------------------------------
+// HMAC-signed cookie helpers (base64url + timing-safe compare).
+// ---------------------------------------------------------------------------
+
+function b64url_encode($s) {
+    return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+}
+function b64url_decode($s) {
+    $p = strlen($s) % 4;
+    if ($p) $s .= str_repeat('=', 4 - $p);
+    return base64_decode(strtr($s, '-_', '+/'));
+}
+
+function signCookie($payload, $secret) {
+    $p = b64url_encode($payload);
+    $sig = b64url_encode(hash_hmac('sha256', $p, $secret, true));
+    return $p . '.' . $sig;
+}
+
+function verifyCookie($cookie, $secret) {
+    if (!is_string($cookie) || strpos($cookie, '.') === false) return null;
+    list($p, $sig) = explode('.', $cookie, 2);
+    $expected = b64url_encode(hash_hmac('sha256', $p, $secret, true));
+    if (!hash_equals($expected, $sig)) return null;
+    return b64url_decode($p);
+}
+
+function issuePassCookie($ip, array $fp, $secret, $ttl) {
+    $expiry = time() + $ttl;
+    $payload = implode('|', [$ip, $fp['kind'], $fp['value'], $expiry]);
+    $value = signCookie($payload, $secret);
+    setcookie('as_pass', $value, [
+        'expires'  => $expiry,
+        'path'     => '/',
+        'secure'   => true,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    return $value;
+}
+
+function hasValidPassCookie($ip, array $fp, $secret) {
+    if (empty($_COOKIE['as_pass'])) return false;
+    $payload = verifyCookie($_COOKIE['as_pass'], $secret);
+    if ($payload === null) return false;
+    $parts = explode('|', $payload);
+    if (count($parts) !== 4) return false;
+    list($c_ip, $c_kind, $c_val, $c_exp) = $parts;
+    if ((int) $c_exp < time()) return false;
+    if ($c_ip !== $ip) return false;
+    if ($c_kind !== $fp['kind'] || $c_val !== $fp['value']) return false;
+    return true;
+}
+
+function clearPassCookie() {
+    setcookie('as_pass', '', [
+        'expires'  => time() - 3600,
+        'path'     => '/',
+        'secure'   => true,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// Challenge dispatch: include the Turnstile page from uploads/.
+// ---------------------------------------------------------------------------
+
+function sendTurnstileChallenge() {
+    $challenge_path = __DIR__ . '/turnstile-challenge.php';
+    if (file_exists($challenge_path)) {
+        header('HTTP/1.1 429 Too Many Requests');
+        header('Cache-Control: no-store');
+        include $challenge_path;
+        exit;
+    }
+    // Fallback if the challenge page is missing.
     header('HTTP/1.0 403 Forbidden');
     exit;
 }
 
-// Already blocked?
-if (in_array($current_ip, getOnlyIp($blocklist))) {
+// ---------------------------------------------------------------------------
+// Main flow (skipped when loaded as a library by turnstile-verify.php)
+// ---------------------------------------------------------------------------
+
+if (defined('IPBLOCKER_LIB_ONLY')) return;
+
+$device_fp = computeDeviceFingerprint();
+
+// Debug: log winning fingerprint kind for the first 10 requests post-deploy.
+// Self-disables by touching a marker file once the counter is reached.
+$debug_marker = __DIR__ . '/.fp-debug.count';
+if (!file_exists(__DIR__ . '/.fp-debug.done')) {
+    $n = (int) @file_get_contents($debug_marker);
+    if ($n < 10) {
+        @file_put_contents($debug_marker, (string) ($n + 1));
+        @error_log('[ipblocker] fingerprint kind=' . $device_fp['kind']);
+    } else {
+        @file_put_contents(__DIR__ . '/.fp-debug.done', '1');
+    }
+}
+
+// 1. Device blocklist check.
+if (isDeviceBlocked($device_fp, $device_block_file)) {
     header('HTTP/1.0 403 Forbidden');
     exit;
 }
 
-// Allow trusted bots and networks
+// 2. Trusted allowlist.
 if (isRealGooglebot($current_ip) || isExcludedIp($current_ip, $exclusion_cidrs) || isExcludedUserAgent($user_agent, $trusted_user_agents)) {
     return;
 }
 
-// Suspicious paths
+// 3. Pattern match (runs regardless of pass cookie — reoffenders re-challenge).
 $bad_paths = [
     'xmlrpc', 'wp-config', 'administrator', 'license', '.env', 'readme', '.git',
-    'install.php', '.aws', 'alfa', 'asrc.txt', 'db.php', 'dialog.php',
+    'install.php', '.aws', 'alfa', 'asrc.txt', 'dsrc.txt', 'db.php', 'dialog.php',
     'g-m-a-i-l-l-o-g-i-n', '.well-known', 'hotmail', 'phpmyadmin', 'xml.php',
     'cong.php', 'classwithtostring.php', 'gecko.php', 'mini.php', 'small.php',
     'radio.php', 'lock360.php', 'xleet.php', 'atomlib.php', '.php7', 'repeater.php',
     '01.php', '.asmx', 'ee.php', 'ads.txt', 'alfanew.php', 'wp-aa.php', '//'
 ];
-
-foreach ($bad_paths as $pattern) {
-    if (stripos($current_url, $pattern) !== false) {
-        logAndBlock($current_ip, $current_url, $user_agent, $timestamp, $blocklist, $blocklist_file);
-    }
-}
-
-// Suspicious user agents
 $bad_ua_patterns = [
     'python-requests', 'SemrushBot', 'Go-http-client', 'python-urllib',
     'RSiteAuditor', 'hypefactors', 'Bytespider', 'externalhit_uatext', 'geedobot'
 ];
 
-foreach ($bad_ua_patterns as $ua_pattern) {
-    if (stripos($user_agent, $ua_pattern) !== false) {
-        logAndBlock($current_ip, $current_url, $user_agent, $timestamp, $blocklist, $blocklist_file);
+$matched = false;
+foreach ($bad_paths as $pattern) {
+    if (stripos($current_url, $pattern) !== false) { $matched = true; break; }
+}
+if (!$matched) {
+    foreach ($bad_ua_patterns as $ua_pattern) {
+        if (stripos($user_agent, $ua_pattern) !== false) { $matched = true; break; }
     }
 }
 
-// Default: allow
-?>
+if ($matched) {
+    poolAppend($blocklist_file, 'ip:' . $current_ip, $current_ip, $timestamp, $current_url, $user_agent);
+    clearPassCookie(); // reoffenders lose their grant immediately
+    sendTurnstileChallenge();
+}
+
+// 4. Pass cookie (only checked for benign requests).
+if (hasValidPassCookie($current_ip, $device_fp, PASS_COOKIE_SECRET)) {
+    return;
+}
+
+// 5. Already-suspicious IP (still in asrc.txt from a prior hit).
+if (poolHasKey($blocklist_file, 'ip:' . $current_ip)) {
+    sendTurnstileChallenge();
+}
+
+// 6. Default: allow.
