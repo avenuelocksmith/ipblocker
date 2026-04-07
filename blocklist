@@ -1,0 +1,155 @@
+<?php
+$blocklist_file = __DIR__ . '/asrc.txt';
+$default_ips = ['34.223.64.17', '136.243.228.198', '71.226.123.168', '152.42.219.230', '65.21.113.246', '5.189.188.55', '176.65.132.19', '62.60.130.210', '160.250.132.165', '176.65.132.19', '62.60.130.228'];
+
+// Initialize blocklist with consistent format if file doesn't exist
+if (!file_exists($blocklist_file)) {
+    $init_entries = array_map(function ($ip) {
+        return "$ip, [INIT]";
+    }, $default_ips);
+    file_put_contents($blocklist_file, implode(PHP_EOL, $init_entries) . PHP_EOL);
+}
+
+// Read blocklist as array of lines
+$blocklist = file($blocklist_file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+
+$current_ip = $_SERVER['REMOTE_ADDR'] ?? 'UNKNOWN';
+$current_url = $_SERVER['REQUEST_URI'] ?? 'UNKNOWN';
+$user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'UNKNOWN';
+$timestamp = date('Y-m-d H:i:s');
+
+// Exclusion CIDRs and Trusted User Agents
+$exclusion_cidrs = [
+    '66.249.64.0/19',    // Googlebot IPv4
+    '2001:4860::/32',    // Googlebot IPv6
+    '146.111.200.0/24',
+    '34.168.0.0/16'
+];
+
+$trusted_user_agents = [
+    'Googlebot', 'Googlebot/2.1', 'Googlebot-Image', 'Googlebot-News', 'Googlebot-Video',
+    'GoogleOther', 'Google-InspectionTool', 'googlebot.com', 'googleusercontent.com'
+];
+
+// Extract only IPs from blocklist entries
+function getOnlyIp($blocklist) {
+    $ips = [];
+    foreach ($blocklist as $entry) {
+        $parts = explode(',', $entry);
+        if (!empty($parts[0])) {
+            $ips[] = trim($parts[0]);
+        }
+    }
+    return $ips;
+}
+
+// CIDR matcher for IPv4 and IPv6
+function ipInCidr($ip, $cidr) {
+    if (strpos($cidr, '/') === false) return $ip === $cidr;
+
+    list($subnet, $mask) = explode('/', $cidr);
+    $mask = (int) $mask;
+
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+        $bin_ip = inet_pton($ip);
+        $bin_subnet = inet_pton($subnet);
+        if ($bin_ip === false || $bin_subnet === false) return false;
+
+        $bytes = floor($mask / 8);
+        $bits = $mask % 8;
+
+        if (strncmp($bin_ip, $bin_subnet, $bytes) !== 0) return false;
+        if ($bits === 0) return true;
+
+        $ip_byte = ord($bin_ip[$bytes]);
+        $subnet_byte = ord($bin_subnet[$bytes]);
+        $mask_byte = ~((1 << (8 - $bits)) - 1) & 0xFF;
+
+        return ($ip_byte & $mask_byte) === ($subnet_byte & $mask_byte);
+    } else {
+        $ip_long = ip2long($ip);
+        $subnet_long = ip2long($subnet);
+        $mask_long = ~((1 << (32 - $mask)) - 1);
+        return ($ip_long & $mask_long) === ($subnet_long & $mask_long);
+    }
+}
+
+// Check exclusion by CIDR or UA
+function isExcludedIp($ip, $cidrs) {
+    foreach ($cidrs as $cidr) {
+        if (ipInCidr($ip, $cidr)) return true;
+    }
+    return false;
+}
+
+function isExcludedUserAgent($ua, $allow_list) {
+    foreach ($allow_list as $allowed) {
+        if (stripos($ua, $allowed) !== false) return true;
+    }
+    return false;
+}
+
+// Reverse DNS and forward DNS check for real Googlebot
+function isRealGooglebot($ip) {
+    $hostname = gethostbyaddr($ip);
+    if (!$hostname || !preg_match('/\.google(bot|usercontent)\.com$/i', $hostname)) return false;
+
+    $resolved_ips = gethostbynamel($hostname);
+    return $resolved_ips && in_array($ip, $resolved_ips);
+}
+
+// Log suspicious IP and block it
+function logAndBlock($ip, $url, $ua, $time, &$blocklist, $blocklist_file) {
+    $logged_ips = getOnlyIp($blocklist);
+
+    if (!in_array($ip, $logged_ips)) {
+        $entry = "$ip, $time, $url, $ua";
+        $blocklist[] = $entry;
+        file_put_contents($blocklist_file, implode(PHP_EOL, $blocklist) . PHP_EOL);
+    }
+
+    header('HTTP/1.0 403 Forbidden');
+    exit;
+}
+
+// Already blocked?
+if (in_array($current_ip, getOnlyIp($blocklist))) {
+    header('HTTP/1.0 403 Forbidden');
+    exit;
+}
+
+// Allow trusted bots and networks
+if (isRealGooglebot($current_ip) || isExcludedIp($current_ip, $exclusion_cidrs) || isExcludedUserAgent($user_agent, $trusted_user_agents)) {
+    return;
+}
+
+// Suspicious paths
+$bad_paths = [
+    'xmlrpc', 'wp-config', 'administrator', 'license', '.env', 'readme', '.git',
+    'install.php', '.aws', 'alfa', 'asrc.txt', 'db.php', 'dialog.php',
+    'g-m-a-i-l-l-o-g-i-n', '.well-known', 'hotmail', 'phpmyadmin', 'xml.php',
+    'cong.php', 'classwithtostring.php', 'gecko.php', 'mini.php', 'small.php',
+    'radio.php', 'lock360.php', 'xleet.php', 'atomlib.php', '.php7', 'repeater.php',
+    '01.php', '.asmx', 'ee.php', 'ads.txt', 'alfanew.php', 'wp-aa.php', '//'
+];
+
+foreach ($bad_paths as $pattern) {
+    if (stripos($current_url, $pattern) !== false) {
+        logAndBlock($current_ip, $current_url, $user_agent, $timestamp, $blocklist, $blocklist_file);
+    }
+}
+
+// Suspicious user agents
+$bad_ua_patterns = [
+    'python-requests', 'SemrushBot', 'Go-http-client', 'python-urllib',
+    'RSiteAuditor', 'hypefactors', 'Bytespider', 'externalhit_uatext', 'geedobot'
+];
+
+foreach ($bad_ua_patterns as $ua_pattern) {
+    if (stripos($user_agent, $ua_pattern) !== false) {
+        logAndBlock($current_ip, $current_url, $user_agent, $timestamp, $blocklist, $blocklist_file);
+    }
+}
+
+// Default: allow
+?>
