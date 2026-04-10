@@ -351,11 +351,11 @@ function clearPassCookie() {
 }
 
 // ---------------------------------------------------------------------------
-// Challenge dispatch: include the Turnstile page from uploads/.
+// Challenge dispatch: include the reCAPTCHA page from uploads/.
 // ---------------------------------------------------------------------------
 
-function sendTurnstileChallenge() {
-    $challenge_path = __DIR__ . '/turnstile-challenge.php';
+function sendRecaptchaChallenge() {
+    $challenge_path = __DIR__ . '/recaptcha-challenge.php';
     if (file_exists($challenge_path)) {
         header('HTTP/1.1 429 Too Many Requests');
         header('Cache-Control: no-store');
@@ -368,7 +368,7 @@ function sendTurnstileChallenge() {
 }
 
 // ---------------------------------------------------------------------------
-// Main flow (skipped when loaded as a library by turnstile-verify.php)
+// Main flow (skipped when loaded as a library by recaptcha-verify.php)
 // ---------------------------------------------------------------------------
 
 if (defined('IPBLOCKER_LIB_ONLY')) return;
@@ -426,7 +426,7 @@ if (!$matched) {
 if ($matched) {
     poolAppend($blocklist_file, 'ip:' . $current_ip, $current_ip, $timestamp, $current_url, $user_agent);
     clearPassCookie(); // reoffenders lose their grant immediately
-    sendTurnstileChallenge();
+    sendRecaptchaChallenge();
 }
 
 // 4. Pass cookie (only checked for benign requests).
@@ -436,7 +436,7 @@ if (hasValidPassCookie($current_ip, $device_fp, PASS_COOKIE_SECRET)) {
 
 // 5. Already-suspicious IP (still in asrc.txt from a prior hit).
 if (poolHasKey($blocklist_file, 'ip:' . $current_ip)) {
-    sendTurnstileChallenge();
+    sendRecaptchaChallenge();
 }
 
 // 6. Default: allow.

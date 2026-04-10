@@ -1,7 +1,7 @@
 <?php
-// turnstile-verify.php
-// Endpoint POSTed to by the challenge page. Validates the Turnstile token
-// via Cloudflare siteverify. On success, removes the IP from asrc.txt and
+// recaptcha-verify.php
+// Endpoint POSTed to by the challenge page. Validates the reCAPTCHA v3 token
+// via Google siteverify. On success, removes the IP from asrc.txt and
 // issues a signed as_pass cookie. On timeout, records the device fingerprint
 // into dsrc.txt.
 
@@ -66,14 +66,14 @@ if ($elapsed > CHALLENGE_TIMEOUT_SECONDS) {
     respond(403, ['ok' => false, 'blocked' => true, 'message' => 'Challenge timeout exceeded.']);
 }
 
-// -------------------- within timeout: call Cloudflare siteverify --------------------
+// -------------------- within timeout: call Google reCAPTCHA siteverify --------------------
 $post = http_build_query([
-    'secret'   => TURNSTILE_SECRET,
+    'secret'   => RECAPTCHA_SECRET,
     'response' => $token,
     'remoteip' => $ip,
 ]);
 
-$ch = curl_init('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+$ch = curl_init('https://www.google.com/recaptcha/api/siteverify');
 curl_setopt_array($ch, [
     CURLOPT_POST           => true,
     CURLOPT_POSTFIELDS     => $post,
@@ -91,12 +91,22 @@ if ($response === false) {
 
 $verify = json_decode($response, true);
 if (!is_array($verify) || empty($verify['success'])) {
-    // Turnstile rejected the token but we're NOT past the timeout yet, so no
+    // reCAPTCHA rejected the token but we're NOT past the timeout yet, so no
     // device block. Let the user try again on the challenge page.
     respond(200, [
         'ok'      => false,
         'blocked' => false,
         'message' => 'Verification failed, please try again.',
+    ]);
+}
+
+// reCAPTCHA v3 score check: score ranges from 0.0 (bot) to 1.0 (human).
+$score = isset($verify['score']) ? (float) $verify['score'] : 0.0;
+if ($score < RECAPTCHA_SCORE_THRESHOLD) {
+    respond(200, [
+        'ok'      => false,
+        'blocked' => false,
+        'message' => 'Verification score too low, please try again.',
     ]);
 }
 

@@ -1,9 +1,9 @@
 <?php
-// turnstile-challenge.php
-// Rendered (via include) by blocklist when a visitor needs to solve Turnstile.
+// recaptcha-challenge.php
+// Rendered (via include) by blocklist when a visitor needs to pass reCAPTCHA v3.
 // Emits the challenge page HTML and stamps as_challenge_ts + as_return cookies.
 
-if (!defined('TURNSTILE_SITE_KEY')) {
+if (!defined('RECAPTCHA_SITE_KEY')) {
     require_once __DIR__ . '/ipblocker-config.php';
     require_once __DIR__ . '/blocklist';
 }
@@ -29,7 +29,7 @@ setcookie('as_return', $return_to, [
 ]);
 
 $deadline_ms = ($now + CHALLENGE_TIMEOUT_SECONDS) * 1000;
-$site_key    = htmlspecialchars(TURNSTILE_SITE_KEY, ENT_QUOTES, 'UTF-8');
+$site_key    = htmlspecialchars(RECAPTCHA_SITE_KEY, ENT_QUOTES, 'UTF-8');
 
 header('Content-Type: text/html; charset=UTF-8');
 ?><!doctype html>
@@ -39,7 +39,7 @@ header('Content-Type: text/html; charset=UTF-8');
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Verifying your request</title>
-<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+<script src="https://www.google.com/recaptcha/api.js?render=<?php echo $site_key; ?>"></script>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
          max-width: 560px; margin: 8vh auto; padding: 24px; color: #222; }
@@ -48,20 +48,22 @@ header('Content-Type: text/html; charset=UTF-8');
   .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
   .error { color: #b00020; margin-top: 12px; display: none; }
   .widget { margin: 20px 0; }
+  .recaptcha-terms { font-size: 0.85em; color: #666; }
+  .recaptcha-terms a { color: #4285f4; }
 </style>
 </head>
 <body>
   <h1>One moment while we verify your request</h1>
-  <p>This site is protected by automated abuse detection. Please complete the
-     challenge below to continue. You have <span class="countdown" id="cd">--:--</span>
+  <p>This site is protected by automated abuse detection. Please wait while we
+     verify your request. You have <span class="countdown" id="cd">--:--</span>
      before the request is declined.</p>
-  <div class="widget">
-    <div class="cf-turnstile"
-         data-sitekey="<?php echo $site_key; ?>"
-         data-callback="onTurnstileSolved"
-         data-theme="light"></div>
+  <div class="widget" id="recaptcha-status">
+    <p>Verifying automatically&hellip;</p>
   </div>
   <p class="error" id="err"></p>
+  <p class="recaptcha-terms">This site is protected by reCAPTCHA and the Google
+     <a href="https://policies.google.com/privacy">Privacy Policy</a> and
+     <a href="https://policies.google.com/terms">Terms of Service</a> apply.</p>
 
 <script>
 (function () {
@@ -158,9 +160,11 @@ header('Content-Type: text/html; charset=UTF-8');
 
   var clientFpPromise = collectClientFp().catch(function () { return 'clientfp:err'; });
 
-  window.onTurnstileSolved = function (token) {
+  var SITE_KEY = <?php echo json_encode(RECAPTCHA_SITE_KEY); ?>;
+
+  function submitToken(token) {
     clientFpPromise.then(function (client_fp) {
-      return fetch('/wp-content/uploads/turnstile-verify.php', {
+      return fetch('/wp-content/uploads/recaptcha-verify.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
@@ -180,15 +184,33 @@ header('Content-Type: text/html; charset=UTF-8');
       var err = document.getElementById('err');
       err.textContent = (r.body && r.body.message) || 'Verification failed. Please try again.';
       err.style.display = 'block';
-      if (window.turnstile) {
-        try { window.turnstile.reset(); } catch (e) {}
-      }
+      retryAfterDelay();
     }).catch(function () {
       var err = document.getElementById('err');
       err.textContent = 'Network error. Please reload the page.';
       err.style.display = 'block';
     });
-  };
+  }
+
+  function executeRecaptcha() {
+    grecaptcha.execute(SITE_KEY, { action: 'challenge' }).then(function (token) {
+      var status = document.getElementById('recaptcha-status');
+      if (status) status.innerHTML = '<p>Verification in progress&hellip;</p>';
+      submitToken(token);
+    }).catch(function () {
+      var err = document.getElementById('err');
+      err.textContent = 'reCAPTCHA failed to execute. Please reload the page.';
+      err.style.display = 'block';
+    });
+  }
+
+  function retryAfterDelay() {
+    setTimeout(function () { executeRecaptcha(); }, 3000);
+  }
+
+  grecaptcha.ready(function () {
+    executeRecaptcha();
+  });
 })();
 </script>
 </body>
